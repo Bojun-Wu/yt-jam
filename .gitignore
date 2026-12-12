@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env*
+!.env.example
+.npm-cache/
+.firebase/
+.tools/
+*-debug.log
+playwright-report/
+test-results/

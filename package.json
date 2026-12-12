@@ -1,0 +1,27 @@
+{
+  "name": "yt-jam",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --configLoader native --base ./",
+    "dev:host": "vite --configLoader native --host --base ./",
+    "build": "tsc --noEmit && vite build --configLoader native --base ./",
+    "preview": "vite preview --configLoader native --base ./",
+    "rules": "node scripts/database-rules.mjs",
+    "test": "node --test tests/model.test.mjs tests/player.test.mjs",
+    "test:firebase": "firebase emulators:exec --only auth,database --project yt-jam \"node --test tests/database.test.mjs\"",
+    "test:browser": "playwright test"
+  },
+  "dependencies": {
+    "firebase": "^12.6.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.0",
+    "@playwright/test": "^1.57.0",
+    "firebase-tools": "^14.26.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.0"
+  },
+  "engines": { "node": ">=22.18.0" }
+}
