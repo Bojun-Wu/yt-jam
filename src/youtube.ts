@@ -25,7 +25,7 @@ export function videoIdFromUrl(input: string) {
 interface VideoResponse {
   id: string
   status?: { embeddable?: boolean; privacyStatus?: string; madeForKids?: boolean }
-  snippet?: { title?: string; liveBroadcastContent?: string }
+  snippet?: { title?: string; liveBroadcastContent?: string; channelTitle?: string; thumbnails?: { medium?: { url?: string } } }
   contentDetails?: { duration?: string }
   liveStreamingDetails?: Record<string, unknown>
 }
@@ -49,23 +49,76 @@ export function verifiedVideo(item: VideoResponse | undefined): Video {
 
 const recentlyVerified = new Map<string, { time: number; video: Video }>()
 
+async function requestYouTube<T>(resource: 'search' | 'videos', options: Record<string, string>, signal?: AbortSignal) {
+  const env = import.meta.env
+  const key = env.VITE_YOUTUBE_API_KEY || (env.DEV && env.VITE_USE_EMULATORS === 'true' ? 'demo-key' : '')
+  if (!key) throw new Error('Configure a YouTube Data API key to add videos.')
+  const timeout = AbortSignal.timeout(12_000)
+  const parameters = new URLSearchParams({ key, ...options })
+  const response = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${parameters}`, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  }).catch((error: unknown) => {
+    if (signal?.aborted) throw error
+    throw new Error('The YouTube request could not finish. Try again shortly.')
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    if (body?.error?.errors?.some((item: { reason?: string }) => /quota|dailyLimit/i.test(item.reason ?? ''))) {
+      throw new Error(resource === 'search'
+        ? 'YouTube search has reached its quota. Try adding the video by link.'
+        : 'YouTube video lookups have reached their quota. Try again later.')
+    }
+    throw new Error(resource === 'search' ? 'YouTube search is unavailable. Try again or add a video by link.'
+      : 'YouTube couldn’t verify this video. Try again shortly.')
+  }
+  return response.json() as Promise<T>
+}
+
+function videoDetails(ids: string[], signal?: AbortSignal) {
+  return requestYouTube<{ items?: VideoResponse[] }>('videos', {
+    id: ids.join(','), part: 'id,status,snippet,contentDetails,liveStreamingDetails',
+    fields: 'items(id,status(embeddable,privacyStatus,madeForKids),snippet(title,liveBroadcastContent,channelTitle,thumbnails(medium(url))),contentDetails(duration),liveStreamingDetails)',
+  }, signal)
+}
+
 export async function lookupVideo(id: string): Promise<Video> {
   if (!VIDEO_ID.test(id)) throw new Error('Invalid video ID.')
   const cached = recentlyVerified.get(id)
   if (cached && Date.now() - cached.time < 10 * 60 * 1000) return cached.video
-  const env = import.meta.env
-  const key = env.VITE_YOUTUBE_API_KEY || (env.DEV && env.VITE_USE_EMULATORS === 'true' ? 'demo-key' : '')
-  if (!key) throw new Error('Configure a YouTube Data API key to add videos.')
-  const parameters = new URLSearchParams({
-    key, id, part: 'id,status,snippet,contentDetails,liveStreamingDetails',
-    fields: 'items(id,status(embeddable,privacyStatus,madeForKids),snippet(title,liveBroadcastContent),contentDetails(duration),liveStreamingDetails)',
-  })
-  const response = await fetch(`https://www.googleapis.com/youtube/v3/videos?${parameters}`, { signal: AbortSignal.timeout(12_000) })
-  if (!response.ok) throw new Error('YouTube couldn’t verify this video. Try again shortly.')
-  const data = await response.json() as { items?: VideoResponse[] }
+  const data = await videoDetails([id])
   const video = verifiedVideo(data.items?.find((item) => item.id === id))
   recentlyVerified.set(id, { time: Date.now(), video })
   return video
+}
+
+export interface SearchResult {
+  video: Video
+  channel: string
+  thumbnail?: string
+}
+
+export async function searchYouTube(query: string, signal: AbortSignal): Promise<SearchResult[]> {
+  const matches = await requestYouTube<{ items?: { id?: { videoId?: string } }[] }>('search', {
+    part: 'snippet', q: query, type: 'video', videoEmbeddable: 'true', maxResults: '15', fields: 'items(id(videoId))',
+  }, signal)
+  const ids = [...new Set((matches.items ?? []).flatMap(({ id }) => id?.videoId && VIDEO_ID.test(id.videoId) ? [id.videoId] : []))]
+  if (!ids.length) return []
+  const details = await videoDetails(ids, signal)
+  const byId = new Map(details.items?.map((entry) => [entry.id, entry]))
+  const results: SearchResult[] = []
+  for (const id of ids) {
+    const entry = byId.get(id)
+    try {
+      const video = verifiedVideo(entry)
+      const url = entry?.snippet?.thumbnails?.medium?.url
+      const thumbnail = url?.startsWith('https://i.ytimg.com/') ? url : undefined
+      recentlyVerified.set(id, { time: Date.now(), video })
+      results.push({ video, channel: entry?.snippet?.channelTitle ?? '', thumbnail })
+    } catch {
+      // Keep matches that pass the same playback checks as manually added links.
+    }
+  }
+  return results
 }
 
 interface YouTubePlayer {

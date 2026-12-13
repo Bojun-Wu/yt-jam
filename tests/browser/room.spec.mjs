@@ -7,14 +7,21 @@ const videos = {
 
 async function stubYouTube(context, mode = '') {
   await context.addInitScript((initialMode) => { window.testMode = initialMode }, mode)
+  await context.route('https://www.googleapis.com/youtube/v3/search?*', async (route) => {
+    const query = new URL(route.request().url()).searchParams.get('q')
+    const items = query === 'Second song' ? [
+      { id: { videoId: 'abcDEfgHIjk' } }, { id: { videoId: 'CHILDsVideo' } },
+    ] : []
+    await route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { items } })
+  })
   await context.route('https://www.googleapis.com/youtube/v3/videos?*', async (route) => {
-    const id = new URL(route.request().url()).searchParams.get('id')
-    await route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { items: [{
+    const ids = new URL(route.request().url()).searchParams.get('id').split(',')
+    await route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { items: ids.map((id) => ({
       id,
-      status: { madeForKids: false, privacyStatus: 'public', embeddable: true },
-      snippet: { title: videos[id], liveBroadcastContent: 'none' },
+      status: { madeForKids: id === 'CHILDsVideo', privacyStatus: 'public', embeddable: true },
+      snippet: { title: videos[id] ?? 'Kids video', liveBroadcastContent: 'none', channelTitle: 'Sample Channel' },
       contentDetails: { duration: 'PT2M' },
-    }] } })
+    })) } })
   })
   await context.route('https://www.youtube.com/iframe_api', (route) => route.fulfill({
     contentType: 'text/javascript',
@@ -85,12 +92,8 @@ async function enter(page, link, name) {
   await page.getByRole('button', { name: 'Continue' }).click()
 }
 
-async function add(page, id) {
-  await page.getByLabel('YouTube video link').fill('https://youtu.be/' + id)
-  await page.getByRole('button', { name: 'Add', exact: true }).click()
-}
-
 async function paste(page, id) {
+  await page.locator('#add-by-link summary').click()
   const field = page.getByLabel('YouTube video link')
   const url = 'https://youtu.be/' + id
   const allowed = await field.evaluate((input, value) => {
@@ -141,6 +144,13 @@ test('three browsers share approvals, control playback and reopen after going of
     await expect(bob.getByRole('heading', { name: 'Watch room' })).toBeVisible()
     await expect(chloe.getByRole('heading', { name: 'Watch room' })).toBeVisible()
 
+    const chat = '<b>Hello, room!</b>'
+    await bob.getByRole('textbox', { name: 'Message' }).fill(chat)
+    await bob.getByRole('button', { name: 'Send' }).click()
+    await expect(chloe.getByRole('log')).toContainText(chat)
+    await expect(chloe.getByRole('log').locator('b')).toHaveCount(0)
+    await expect(bob.getByRole('textbox', { name: 'Message' })).toHaveValue('')
+
     await alice.getByRole('switch', { name: 'Approve new videos' }).click()
     await expect(alice.getByRole('switch', { name: 'Approve new videos' })).toHaveAttribute('aria-checked', 'true')
     await paste(bob, 'M7lc1UVf_VE')
@@ -160,7 +170,11 @@ test('three browsers share approvals, control playback and reopen after going of
 
     await alice.getByRole('switch', { name: 'Approve new videos' }).click()
     await expect(alice.getByRole('switch', { name: 'Approve new videos' })).toHaveAttribute('aria-checked', 'true')
-    await add(alice, 'abcDEfgHIjk')
+    await alice.getByRole('searchbox', { name: 'Search YouTube' }).fill('Second song')
+    await alice.getByRole('button', { name: 'Search', exact: true }).click()
+    await expect(alice.getByRole('list', { name: 'YouTube search results' })).toContainText('Sample Channel')
+    await expect(alice.getByRole('button', { name: 'Add Kids video' })).toHaveCount(0)
+    await alice.getByRole('button', { name: 'Add Second song' }).click()
     await expect(chloe.getByRole('button', { name: /^Second song/ })).toBeVisible()
     await expect(alice.getByRole('heading', { name: 'Video requests' })).toHaveCount(0)
     await alice.evaluate(() => window.testNativePause())
@@ -226,6 +240,7 @@ test('three browsers share approvals, control playback and reopen after going of
     await expect(returning.getByRole('heading', { name: 'Room is paused' })).toBeVisible()
     await returning.getByRole('button', { name: 'Reopen room' }).click()
     await expect(returning.getByRole('heading', { name: 'Watch room' })).toBeVisible()
+    await expect(returning.getByRole('log')).toContainText(chat)
     await expect(returning.locator('#now-playing')).toContainText('First song')
     await expect(returning.getByRole('button', { name: 'Pause for everyone' })).toBeEnabled()
     await expect.poll(() => returning.evaluate(() => window.testPlayer?.position)).toBeGreaterThanOrEqual(8)
@@ -242,6 +257,60 @@ test('three browsers share approvals, control playback and reopen after going of
     expect(calls).toEqual({ inSync: { seeks: 0, plays: 0 }, behind: { seeks: 1, plays: 0 } })
   } finally {
     await Promise.all([aliceContext.close(), bobContext.close(), chloeContext.close()])
+  }
+})
+
+test('a scrolling playlist centers track changes and keeps its action hover states visible', async ({ page }) => {
+  await stubYouTube(page.context())
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Create a room' }).click()
+  await expect(page.getByRole('heading', { name: 'Watch room' })).toBeVisible()
+  await page.getByRole('searchbox', { name: 'Search YouTube' }).fill('Second song')
+  await page.getByRole('button', { name: 'Search', exact: true }).click()
+  const addTrack = page.getByRole('button', { name: 'Add Second song' })
+  const list = page.locator('#queue')
+  const rows = list.locator('.queue-item')
+  for (let count = 1; count <= 16; count++) {
+    await addTrack.click()
+    await expect(rows).toHaveCount(count)
+  }
+  expect(await list.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
+
+  async function expectCentered(index) {
+    await expect(rows.nth(index)).toHaveAttribute('aria-current', 'true')
+    await expect.poll(() => list.evaluate((element) => {
+      const row = element.querySelector('[aria-current="true"]').getBoundingClientRect()
+      const viewport = element.getBoundingClientRect()
+      return Math.abs(row.top + row.height / 2 - (viewport.top + element.clientHeight / 2))
+    })).toBeLessThan(2)
+  }
+
+  await rows.nth(7).getByRole('button', { name: /^Second song/ }).click()
+  await expectCentered(7)
+  await page.getByRole('button', { name: 'Next track' }).click()
+  await expectCentered(8)
+  await page.getByRole('button', { name: 'Previous track' }).click()
+  await expectCentered(7)
+
+  await list.evaluate((element) => { element.scrollTop = 0 })
+  await page.getByRole('button', { name: 'Pause for everyone' }).click()
+  await expect(page.getByRole('button', { name: 'Play for everyone' })).toBeEnabled()
+  expect(await list.evaluate((element) => element.scrollTop)).toBe(0)
+  await page.getByRole('button', { name: 'Play for everyone' }).click()
+  await seek(page, 119200)
+  await expect(page.locator('#timecode')).toContainText('1:59')
+  await page.evaluate(() => window.testFinishVideo())
+  await expectCentered(8)
+
+  for (const row of [rows.nth(7), rows.nth(8)]) {
+    for (const selector of ['.drag-handle', '.queue-link', '.danger']) {
+      const action = row.locator(selector)
+      await action.hover()
+      const backgrounds = await action.evaluate((element) => [getComputedStyle(element).backgroundColor,
+        getComputedStyle(element.closest('.queue-item')).backgroundColor])
+      expect(backgrounds[0]).not.toBe('rgba(0, 0, 0, 0)')
+      expect(backgrounds[0]).not.toBe(backgrounds[1])
+    }
   }
 })
 

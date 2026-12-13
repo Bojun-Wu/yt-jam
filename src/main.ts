@@ -1,9 +1,9 @@
 import './style.css'
 import { connect, configured, connectionHelp } from './firebase'
-import { admissionStatus, ID_PATTERN, positionAt, ROOM_RETENTION_MS, SEATS } from './model'
+import { admissionStatus, CHAT_TEXT_LIMIT, ID_PATTERN, positionAt, ROOM_RETENTION_MS, SEATS, type Video } from './model'
 import { newId, Room } from './room'
 import { enablePlaylistDrag } from './reorder'
-import { lookupVideo, RoomPlayer, videoIdFromUrl } from './youtube'
+import { lookupVideo, RoomPlayer, searchYouTube, videoIdFromUrl, type SearchResult } from './youtube'
 
 const app = document.querySelector<HTMLElement>('#app')!
 app.innerHTML = `
@@ -36,6 +36,10 @@ let moderationOpen = false
 let videoNotice = ''
 let videoAction: 'retry' | 'join' | undefined
 const regions = new Map<string, string>()
+let searchRequest: AbortController | undefined
+let lastSearch = ''
+let searchResults = new Map<string, Video>()
+const chatTime = new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' })
 const namePrefixes = ['Apple', 'Apricot', 'Blueberry', 'Cherry', 'Clover', 'Cocoa', 'Kiwi', 'Lemon', 'Mango',
   'Maple', 'Mint', 'Peach', 'Pear', 'Pepper', 'Plum', 'Tangerine']
 const nameAnimals = ['Badger', 'Bear', 'Bunny', 'Deer', 'Dove', 'Fox', 'Heron', 'Koala', 'Lynx',
@@ -96,6 +100,10 @@ function displayTime(ms: number) {
 
 function mount(next: string, html: string) {
   if (screen === next) return
+  searchRequest?.abort()
+  searchRequest = undefined
+  lastSearch = ''
+  searchResults.clear()
   player?.destroy()
   player = undefined
   videoNotice = ''
@@ -170,16 +178,39 @@ function roomShell(active: Room) {
         <section class="card people-panel"><h2>People online</h2><div id="people" class="people"></div></section>
       </section>
       <aside class="sidebar">
-        <section class="card queue-panel">
-          <div class="section-heading"><h2>Playlist</h2><span id="queue-count" class="count"></span></div>
-          <form id="add-form" class="add-form">
-            <label for="video-url">YouTube video link</label>
+        <section class="card chat-panel" aria-labelledby="chat-heading">
+          <h2 id="chat-heading">Room chat</h2>
+          <div id="chat-log" class="chat-log" role="log" aria-labelledby="chat-heading" tabindex="0"></div>
+          <form id="chat-form" class="add-fields">
+            <input id="chat-message" name="message" aria-label="Message" maxlength="${CHAT_TEXT_LIMIT}" required
+              autocomplete="off" placeholder="Write a message" />
+            <button id="send-message" class="primary" type="submit">Send</button>
+          </form>
+        </section>
+        <section class="card search-panel">
+          <form id="search-form">
+            <label for="search-query">Search YouTube</label>
             <div class="add-fields">
-              <input id="video-url" name="video" type="url" autocomplete="off" required placeholder="Paste a YouTube link" />
-              <button class="primary" type="submit">Add</button>
+              <input id="search-query" name="query" type="search" required maxlength="120" placeholder="Song, artist, or video title" />
+              <button class="primary" type="submit">Search</button>
             </div>
           </form>
-          <div id="queue"></div>
+          <p id="search-status" class="search-status" role="status" hidden></p>
+          <div id="search-results"></div>
+          <details id="add-by-link">
+            <summary>Add by link</summary>
+            <form id="add-form" class="add-form">
+              <label for="video-url">YouTube video link</label>
+              <div class="add-fields">
+                <input id="video-url" name="video" type="url" autocomplete="off" required placeholder="Paste a YouTube link" />
+                <button class="secondary" type="submit">Add</button>
+              </div>
+            </form>
+          </details>
+        </section>
+        <section class="card queue-panel">
+          <div class="section-heading"><h2>Playlist</h2><span id="queue-count" class="count"></span></div>
+          <div id="queue" aria-label="Playlist tracks" tabindex="0"></div>
           <div id="my-pending"></div>
         </section>
         <div id="moderation"></div>
@@ -225,7 +256,7 @@ function showRoom(active: Room) {
   region('presence', `<i></i> ${active.connected ? `${active.presence.online.length} / ${SEATS} online` : 'Reconnecting'}`)
   const placeholder = byId('player-empty')!
   placeholder.hidden = Boolean(item)
-  if (!item) placeholder.querySelector('p')!.textContent = queue.length ? 'Press play to start' : 'Add a YouTube link to start'
+  if (!item) placeholder.querySelector('p')!.textContent = queue.length ? 'Press play to start' : 'Search YouTube to start'
   const playerStatus = playback?.playing ? 'Now playing' : duration > 0 && position >= duration ? 'Finished' : 'Paused'
   region('now-playing', item && playback ? `<div><h2>${escape(item.title)}</h2><span>${playerStatus}</span></div>`
     : queue.length ? `<h2>${escape(queue[0][1].title)}</h2><span>Up next</span>` : '<h2>Nothing playing</h2>')
@@ -248,6 +279,9 @@ function showRoom(active: Room) {
       ${active.host && seat.uid !== active.uid ? `<button class="quiet danger" data-action="kick" data-id="${escape(seat.uid)}">Remove member</button>` : ''}
     </div>`).join(''))
   region('queue-count', String(queue.length))
+  const queuePanel = byId('queue')!
+  const previousTrack = queuePanel.querySelector<HTMLElement>('.queue-item[aria-current="true"]')?.dataset.entry
+  const previousScroll = queuePanel.scrollTop
   const focusedEntry = document.activeElement?.closest<HTMLElement>('.drag-handle')?.closest<HTMLElement>('.queue-item')?.dataset.entry
   region('queue', queue.length ? `<ol class="queue-list">${queue.map(([id, video], index) => `
     <li class="queue-item" data-entry="${id}"${index === currentIndex ? ' aria-current="true"' : ''}>
@@ -260,16 +294,113 @@ function showRoom(active: Room) {
           aria-label="Open ${escape(video.title)} on YouTube" title="Open on YouTube"><span aria-hidden="true">↗</span></a>
         <button class="quiet danger" data-action="remove" data-id="${id}" aria-label="Remove ${escape(video.title)}"${disabled}>×</button>
       </div>
-    </li>`).join('')}</ol>` : '<p class="empty-state">Add a YouTube link to start the playlist.</p>')
+    </li>`).join('')}</ol>` : '<p class="empty-state">No videos in the playlist yet.</p>')
   if (focusedEntry && document.activeElement === document.body) {
-    byId('queue')?.querySelector<HTMLButtonElement>(`[data-entry="${focusedEntry}"] .drag-handle`)?.focus()
+    queuePanel.querySelector<HTMLButtonElement>(`[data-entry="${focusedEntry}"] .drag-handle`)?.focus({ preventScroll: true })
+  }
+  if (queuePanel.scrollHeight > queuePanel.clientHeight) {
+    const currentTrack = queuePanel.querySelector<HTMLElement>('.queue-item[aria-current="true"]')
+    if (currentTrack && currentTrack.dataset.entry !== previousTrack) {
+      const row = currentTrack.getBoundingClientRect()
+      const list = queuePanel.getBoundingClientRect()
+      queuePanel.scrollTop += row.top - list.top + (row.height - queuePanel.clientHeight) / 2
+    } else if (queuePanel.scrollTop !== previousScroll) {
+      queuePanel.scrollTop = previousScroll
+    }
   }
   const ownPending = active.host ? [] : pending.filter(([, entry]) => entry.requester === active.uid)
   region('my-pending', ownPending.length ? `<div class="proposals"><h3>Awaiting approval</h3>
     <ul>${ownPending.map(([, entry]) => `<li>${escape(entry.title)}</li>`).join('')}</ul></div>` : '')
   showModeration(active)
+  showChat(active)
   player?.update(playback, item?.videoId ?? '', !active.connected)
   showPlayerNotice()
+}
+
+function showChat(active: Room) {
+  const log = byId('chat-log')!
+  const form = byId<HTMLFormElement>('chat-form')!
+  const available = active.chatStatus === 'ready'
+  const nearEnd = log.scrollHeight - log.clientHeight - log.scrollTop < 32
+  byId<HTMLInputElement>('chat-message')!.disabled = !available || !active.connected
+  byId<HTMLButtonElement>('send-message')!.disabled = !available || !active.connected || form.dataset.sending === 'true'
+  const empty = active.chatStatus === 'unavailable' ? 'Chat is unavailable in this room.'
+    : available ? 'No messages yet.' : 'Loading chat…'
+  const html = active.messages.length ? `<ol>${active.messages.map(([, entry]) => `
+    <li class="chat-entry${entry.uid === active.uid ? ' own-message' : ''}">
+      <span class="chat-name">${escape(entry.name)}</span>
+      <time datetime="${new Date(entry.sentAt).toISOString()}">${chatTime.format(entry.sentAt)}</time>
+      <p>${escape(entry.text)}</p>
+    </li>`).join('')}</ol>` : `<p class="empty-state">${empty}</p>`
+  if (regions.get('chat-log') !== html) {
+    region('chat-log', html)
+    if (nearEnd) log.scrollTop = log.scrollHeight
+  }
+}
+
+function showSearchResults(results: SearchResult[]) {
+  searchResults = new Map(results.map(({ video }) => [video.videoId, video]))
+  region('search-results', results.length ? `<ul class="search-list" aria-label="YouTube search results">
+    ${results.map(({ video, channel, thumbnail }) => `<li class="search-result">
+      ${thumbnail ? `<img src="${escape(thumbnail)}" alt="" width="88" height="50" loading="lazy" />` : ''}
+      <div class="search-result-title">
+        <strong>${escape(video.title)}</strong><span>${channel ? escape(channel) + ' · ' : ''}${displayTime(video.duration)}</span>
+      </div>
+      <button class="secondary search-add" data-action="add-result" data-id="${video.videoId}"
+        aria-label="Add ${escape(video.title)}">Add</button>
+    </li>`).join('')}
+  </ul>` : '')
+}
+
+async function runSearch(form: HTMLFormElement, query: string) {
+  if (!query || query === lastSearch) return
+  searchRequest?.abort()
+  const request = new AbortController()
+  searchRequest = request
+  lastSearch = query
+  showSearchResults([])
+  const status = byId('search-status')!
+  status.hidden = false
+  status.textContent = 'Searching YouTube…'
+  try {
+    const results = await searchYouTube(query, request.signal)
+    if (!form.isConnected || request.signal.aborted) return
+    showSearchResults(results)
+    status.textContent = results.length ? '' : 'No playable results. Try a different title or add by link.'
+    status.hidden = results.length > 0
+  } catch (error) {
+    if (!form.isConnected || request.signal.aborted) return
+    lastSearch = ''
+    status.textContent = error instanceof Error ? error.message : 'YouTube search is unavailable.'
+  } finally {
+    if (searchRequest === request) searchRequest = undefined
+  }
+}
+
+async function addToPlaylist(active: Room, video: Video) {
+  if (active !== room) return
+  const pending = await active.add(video)
+  message(pending ? 'Submitted for host approval.' : 'Added to the playlist.')
+}
+
+async function sendChat(active: Room, form: HTMLFormElement) {
+  if (form.dataset.sending === 'true') return
+  const input = byId<HTMLInputElement>('chat-message')!
+  if (!input.value.trim()) return
+  const draft = input.value
+  form.dataset.sending = 'true'
+  showChat(active)
+  try {
+    await active.sendMessage(draft)
+    if (input.value === draft) input.value = ''
+    const log = byId('chat-log')
+    if (active === room && log) log.scrollTop = log.scrollHeight
+  } catch {
+    if (active === room) message('The message could not be sent. Try again.')
+  } finally {
+    delete form.dataset.sending
+    if (form.isConnected) showChat(active)
+  }
 }
 
 function showModeration(active: Room) {
@@ -443,6 +574,10 @@ app.addEventListener('submit', (event) => {
     rememberNickname(name)
     wantSeat = true
     void act(() => active.apply(name))
+  } else if (form.id === 'search-form' && active) {
+    void runSearch(form, String(values.get('query') ?? '').trim())
+  } else if (form.id === 'chat-form' && active) {
+    void sendChat(active, form)
   } else if (form.id === 'add-form' && active && form.dataset.submitting !== 'true') {
     form.dataset.submitting = 'true'
     void act(async () => {
@@ -450,9 +585,8 @@ app.addEventListener('submit', (event) => {
         const id = videoIdFromUrl(String(values.get('video')))
         const video = await lookupVideo(id)
         if (active !== room) return
-        const pending = await active.add(video)
+        await addToPlaylist(active, video)
         form.reset()
-        message(pending ? 'Submitted for host approval.' : 'Added to the playlist.')
       } finally {
         delete form.dataset.submitting
       }
@@ -504,6 +638,14 @@ app.addEventListener('click', (event) => {
       break
     case 'play': case 'pause': case 'advance': case 'previous': void act(() => active.control(action)); break
     case 'play-entry': void act(() => active.playEntry(id)); break
+    case 'add-result': {
+      const video = searchResults.get(id)
+      if (video && active.connected && !button.disabled) {
+        button.disabled = true
+        void act(() => addToPlaylist(active, video)).finally(() => { button.disabled = false })
+      }
+      break
+    }
     case 'remove': void act(() => active.remove(id)); break
     case 'member-mode': case 'video-mode': void act(() => active.changeMode(action === 'member-mode' ? 'member' : 'video')); break
     case 'approve-member': case 'reject-member': case 'kick': case 'unblock': void act(() => active.moderateMember(action, id)); break

@@ -1,8 +1,9 @@
-import { get, onValue, onDisconnect, ref, serverTimestamp, set, update } from 'firebase/database'
+import { get, limitToLast, onValue, onDisconnect, orderByChild, query, ref, serverTimestamp, set, update } from 'firebase/database'
 import type { Firebase } from './firebase'
 import {
   admissionStatus, acceptedAt, HEARTBEAT_MS, leaseEnd, moveEntry, orderedEntries, positionAt, presenceAt, roomState, SEATS,
-  type Admission, type ById, type Command, type Item, type Lease, type Meta, type Playback, type Seat, type Settings, type Video,
+  CHAT_MESSAGE_LIMIT, CHAT_TEXT_LIMIT,
+  type Admission, type ById, type ChatMessage, type Command, type Item, type Lease, type Meta, type Playback, type Seat, type Settings, type Video,
 } from './model'
 
 type Patch = Record<string, unknown>
@@ -23,6 +24,8 @@ export class Room {
   items: ById<Item> = {}
   ranks: ById<number> = {}
   playback: Playback | null = null
+  messages: [id: string, message: ChatMessage][] = []
+  chatStatus: 'loading' | 'ready' | 'unavailable' = 'loading'
   connected = false
   unavailable = false
   guestOpen: boolean | null = null
@@ -178,6 +181,8 @@ export class Room {
       this.items = {}
       this.ranks = {}
       this.playback = null
+      this.messages = []
+      this.chatStatus = 'loading'
       return
     }
     if (this.content.length) return
@@ -185,7 +190,26 @@ export class Room {
       onValue(this.path('items'), (snapshot) => { this.items = snapshot.val() ?? {}; this.changed() }, () => undefined),
       onValue(this.path('queueOrder'), (snapshot) => { this.ranks = snapshot.val() ?? {}; this.changed() }, () => undefined),
       onValue(this.path('playback'), (snapshot) => { this.playback = snapshot.val(); this.changed() }, () => undefined),
+      onValue(query(this.path('chat'), orderByChild('sentAt'), limitToLast(CHAT_MESSAGE_LIMIT)), (snapshot) => {
+        const messages: Room['messages'] = []
+        snapshot.forEach((entry) => { messages.push([entry.key, entry.val() as ChatMessage]) })
+        this.messages = messages
+        this.chatStatus = 'ready'
+        this.changed()
+      }, () => {
+        this.messages = []
+        this.chatStatus = 'unavailable'
+        this.changed()
+      }),
     ]
+  }
+
+  async sendMessage(input: string) {
+    const text = input.trim()
+    if (!text || text.length > CHAT_TEXT_LIMIT) throw new Error(`Enter a message of 1–${CHAT_TEXT_LIMIT} characters.`)
+    const seat = this.mySeat?.[1]
+    if (!seat || !this.connected || this.closed || this.chatStatus !== 'ready') throw new Error('Chat is unavailable right now.')
+    await set(this.path('chat/' + newId()), { uid: this.uid, name: seat.name, text, sentAt: serverTimestamp() })
   }
 
   private watchLeases() {

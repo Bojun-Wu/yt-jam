@@ -1,5 +1,5 @@
 import { writeFileSync, readFileSync } from 'node:fs'
-import { SEATS, LEASE_MS, ROOM_RETENTION_MS, DRAFT_MS } from '../src/model.ts'
+import { SEATS, LEASE_MS, ROOM_RETENTION_MS, DRAFT_MS, CHAT_MESSAGE_LIMIT, CHAT_TEXT_LIMIT } from '../src/model.ts'
 
 const all = (...conditions) => '(' + conditions.join(' && ') + ')'
 const any = (...conditions) => '(' + conditions.join(' || ') + ')'
@@ -151,6 +151,7 @@ const initialPlay = all(
   ),
 )
 const needsVideoReview = all(type(nextRoom, 'add'), eq(val(settings, 'videoReview'), 'true'))
+const chatText = [' ', '\t', '\r', '\n'].reduce((value, character) => `${value}.replace(${JSON.stringify(character)}, '')`, 'newData.val()')
 const rules = {
   rules: {
     '.read': false,
@@ -164,7 +165,7 @@ const rules = {
           eq(val('newData', 'meta/settings/memberReview'), 'false'), eq(val('newData', 'meta/settings/videoReview'), 'false'),
           eq(val('newData', 'meta/settings/memberEpoch'), '0'), eq(val('newData', 'meta/settings/videoEpoch'), '0'),
           not(exists(child('newData', 'meta/videoReleases'))),
-          ...['seats', 'connections', 'items', 'queueOrder', 'playback'].map((key) => not(exists(child('newData', key))))),
+          ...['seats', 'connections', 'items', 'queueOrder', 'playback', 'chat'].map((key) => not(exists(child('newData', key))))),
         '.validate': 'newData.hasChild("meta")',
         meta: {
           '.read': participant,
@@ -279,6 +280,21 @@ const rules = {
               $other: { '.validate': false },
             },
           },
+        },
+        chat: {
+          '.indexOn': 'sentAt',
+          '.read': all(activeMember, "query.orderByChild === 'sentAt'", 'query.limitToLast > 0',
+            `query.limitToLast <= ${CHAT_MESSAGE_LIMIT}`),
+          $messageId: schema({
+            uid: uidField,
+            name: nameField,
+            sentAt: numberField,
+            text: { '.validate': `newData.isString() && newData.val().length <= ${CHAT_TEXT_LIMIT} && ${chatText}.length > 0` },
+          }, [], {
+            '.write': all(activeMember, id('$messageId'), '!data.exists()', 'newData.exists()',
+              eq(val('newData', 'uid'), 'auth.uid'), eq(val('newData', 'name'), val(seat(room, mine), 'name')),
+              eq(val('newData', 'sentAt'), 'now')),
+          }),
         },
         items: {
           '.read': sharedContent,

@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
-import { get, goOffline, onDisconnect, ref, serverTimestamp, set, update } from 'firebase/database'
-import { LEASE_MS, ROOM_RETENTION_MS } from '../src/model.ts'
+import { get, goOffline, limitToLast, onDisconnect, orderByChild, query, ref, serverTimestamp, set, update } from 'firebase/database'
+import { CHAT_MESSAGE_LIMIT, CHAT_TEXT_LIMIT, LEASE_MS, ROOM_RETENTION_MS } from '../src/model.ts'
 
 let env
 const unique = () => randomBytes(16).toString('base64url')
@@ -256,6 +256,37 @@ test('only the current host can bypass review, and members can select approved p
   }))
   assert.equal((await read(owner, id, 'playback')).entryId, guestEntry)
   assert.equal((await read(owner, id, 'items/' + hostEntry)).status, 'approved')
+})
+
+test('room chat is bounded, append-only, and requires a current room seat', async () => {
+  const id = unique()
+  const owner = account('chat-owner')
+  const guest = account('chat-guest')
+  const outsider = account('chat-outsider')
+  const recent = (user, limit = CHAT_MESSAGE_LIMIT) => query(at(user, id, 'chat'), orderByChild('sentAt'), limitToLast(limit))
+  await create(owner, id)
+  await join(owner, id, 1, 'start', '0')
+  await apply(guest, id, 2)
+  await assertFails(get(recent(guest)))
+  await assertFails(get(recent(outsider)))
+  const guestSession = await join(guest, id, 3, 'join', '1')
+  const location = 'chat/' + unique()
+  const message = { uid: guest.uid, name: guest.uid, text: 'Hello, room!', sentAt: serverTimestamp() }
+  await assertFails(set(at(guest, id, location), { ...message, name: owner.uid }))
+  await assertFails(set(at(guest, id, location), { ...message, uid: owner.uid }))
+  await assertFails(set(at(guest, id, location), { ...message, text: ' \t\n ' }))
+  await assertFails(set(at(guest, id, location), { ...message, text: 'a'.repeat(CHAT_TEXT_LIMIT + 1) }))
+  await assertSucceeds(set(at(guest, id, location), message))
+  await assertFails(set(at(guest, id, location), null))
+  await assertFails(set(at(guest, id, location), { ...message, text: 'Updated' }))
+  await assertFails(get(at(owner, id, 'chat')))
+  await assertFails(get(recent(owner, CHAT_MESSAGE_LIMIT + 1)))
+  const received = (await assertSucceeds(get(recent(owner)))).val()[location.split('/')[1]]
+  assert.equal(received.text, message.text)
+  assert.equal(typeof received.sentAt, 'number')
+  await leave(guest, id, guestSession)
+  await assertFails(get(recent(guest)))
+  await assertFails(set(at(guest, id, 'chat/' + unique()), message))
 })
 
 test('expired links deny settings and reactivation while their identity stays reserved', async () => {

@@ -41,8 +41,9 @@ The browser configuration is included in the published site. Firebase Security R
 
 ## Room behavior
 
-- Paste a video link and click **Add**. The first approved video starts automatically. Click any playlist entry to play it for the room, or use **Previous track** and **Next track**. Played videos remain in the playlist. Drag a handle to reorder an entry, or focus the handle and use the arrow keys.
+- Search YouTube by song, artist, or video title, then click **Add** beside a result. **Add by link** also accepts a YouTube URL. Searches use the existing YouTube Data API key and the project's search quota. The first approved video starts automatically. Click any playlist entry to play it for the room, or use **Previous track** and **Next track**. Played videos remain in the playlist. Drag a handle to reorder an entry, or focus the handle and use the arrow keys.
 - Hosts can require approval for videos submitted by other members. The host's own videos go straight to the playlist.
+- Room members can send text messages in **Room chat**. The chat displays the latest 50 messages. Publish the repository's Realtime Database rules to enable chat on an existing live site.
 - Room controls and detectable native YouTube play, pause, and seek actions sync across members. YouTube player events can be ambiguous during ads or buffering. Use **Sync to room** to catch up or **Join playback** when the browser blocks autoplay.
 - Each Firebase identity takes one seat per room. Disconnects use Firebase server timestamps with a three-minute presence timeout as a fallback. An empty room stays available to its previous members for seven days. Expired room records still count toward database storage.
 - All rooms share the project's Spark limits for connections, storage, and downloads. Check **Realtime Database → Usage** in the Firebase console to monitor usage.

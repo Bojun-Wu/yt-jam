@@ -4,6 +4,8 @@ export const LEASE_MS = 180_000
 export const ROOM_RETENTION_MS = 168 * 60 * 60 * 1000
 export const DRAFT_MS = 10 * 60 * 1000
 export const ID_PATTERN = /^[A-Za-z0-9_-]{22}$/
+export const CHAT_MESSAGE_LIMIT = 50
+export const CHAT_TEXT_LIMIT = 500
 
 export interface Settings {
   memberReview: boolean
@@ -57,6 +59,13 @@ export interface Video {
   videoId: string
   title: string
   duration: number
+}
+
+export interface ChatMessage {
+  uid: string
+  name: string
+  text: string
+  sentAt: number
 }
 
 export interface Item extends Video {
